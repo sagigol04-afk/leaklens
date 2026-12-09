@@ -31,6 +31,7 @@ leaklens                                   # scan the current folder
 leaklens path/to/project                   # scan another folder
 leaklens https://github.com/user/repo      # scan a remote repo (full history)
 leaklens --web https://your-site.com       # scan a live website
+leaklens --supabase https://xxxx.supabase.co KEY [tables...]   # check Supabase RLS
 leaklens --version
 leaklens --help
 ```
@@ -130,6 +131,26 @@ Scripts scanned:          2
 External scripts skipped: 1
 ```
 
+## Checking Supabase for missing RLS
+
+```bash
+leaklens --supabase https://xxxx.supabase.co/rest/v1/ <public-key> [table ...]
+```
+
+In Supabase, the public (`anon` / `sb_publishable_`) key is meant to live in the browser. The real protection is **Row Level Security (RLS)**: per-table rules that decide who may read what. If a developer forgets to turn RLS on, anyone holding the public key can read the whole table.
+
+LeakLens connects with the **public key only** and tries to read one row from each table:
+
+| Result | Meaning |
+|---|---|
+| rows come back | **CRITICAL** - RLS is off, the table is readable by anyone |
+| empty list `[]` | the table is protected (or empty) |
+| permission error | the table is protected |
+
+If you don't name any tables, LeakLens tries to list them from the Data API. Many projects block that listing with the public key (which is fine), so you can pass the table names yourself. LeakLens refuses to run with a `service_role` / `sb_secret_` key.
+
+Only ever run this against a Supabase project you own or are allowed to test.
+
 ## Example: catching a deleted key
 
 A developer commits a key, notices the mistake, and deletes it in the next commit. The current code looks clean, but the key is still in history:
@@ -179,7 +200,7 @@ All detection logic lives in one function, `find_secrets()`, which is shared by 
 - [x] More secret types (Supabase, Telegram bots, database URLs, service accounts)
 - [x] Install with `pip install` and run as `leaklens`
 - [x] Scan live websites' JavaScript
-- [ ] Check Supabase / Firebase databases for missing access rules
+- [x] Check Supabase projects for tables exposed without RLS
 - [ ] Web dashboard (FastAPI + Next.js) with AI-generated fix explanations
 
 ## Ethical use

@@ -4,6 +4,7 @@ Usage:
     leaklens [folder]
     leaklens https://github.com/user/repo
     leaklens --web https://your-site.com
+    leaklens --supabase https://xxxx.supabase.co PUBLIC_KEY
 """
 
 import argparse
@@ -21,7 +22,7 @@ import urllib.request
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 PATTERNS = {
     # AI providers
@@ -437,6 +438,124 @@ def run_web_scan(url):
     return 1 if counts["CRITICAL"] or counts["HIGH"] else 0
 
 
+# ---------- scanning Supabase (RLS check) ----------
+
+SUPABASE_SYSTEM_DEFS = {"", "rpc"}
+
+
+def supabase_root(base):
+    """Return the Data API root (.../rest/v1/), whether the user gave that or the project URL."""
+    base = base.rstrip("/")
+    if not base.endswith("/rest/v1"):
+        base += "/rest/v1"
+    return base + "/"
+
+
+def supabase_headers(key):
+    """Headers for a Supabase request. New sb_publishable_ keys are NOT JWTs,
+    so they go only in 'apikey'. Old anon keys (eyJ...) also go in Bearer."""
+    headers = {"apikey": key, "User-Agent": USER_AGENT}
+    if key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def supabase_tables(base, key):
+    """Ask the Data API for its OpenAPI spec and return the list of table names."""
+    root = supabase_root(base)
+    request = urllib.request.Request(root, headers=supabase_headers(key))
+    with urllib.request.urlopen(request, timeout=15) as response:
+        spec = json.loads(response.read(MAX_DOWNLOAD_BYTES).decode("utf-8", errors="ignore"))
+    definitions = spec.get("definitions", {})
+    return [name for name in definitions if name not in SUPABASE_SYSTEM_DEFS]
+
+
+def supabase_probe(base, key, table):
+    """Try to read one row from a table with the public key.
+    Returns (status, rows_count). status is 'exposed', 'protected' or 'empty'."""
+    root = supabase_root(base)
+    url = f"{root}{table}?select=*&limit=1"
+    request = urllib.request.Request(url, headers=supabase_headers(key))
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            rows = json.loads(response.read(MAX_DOWNLOAD_BYTES).decode("utf-8", errors="ignore"))
+        if isinstance(rows, list) and rows:
+            return "exposed", len(rows)
+        return "empty", 0
+    except urllib.error.HTTPError as error:
+        # 401/403 (and the RLS 400) mean the row was blocked -> protected
+        if error.code in (400, 401, 403):
+            return "protected", 0
+        raise
+
+
+def run_supabase_scan(base, key, tables):
+    """Check Supabase tables for missing RLS, using only the public key.
+    If no tables are given, try to list them from the Data API spec."""
+    print(f"Scanning Supabase: {base}\n")
+
+    if key.startswith(("sb_secret_", "service_role")):
+        print("Refusing to run: that looks like a SECRET key. Use the public")
+        print("(anon / sb_publishable_) key only.")
+        return 2
+    if not key.startswith(("sb_publishable_", "eyJ")):
+        print("Warning: this does not look like a public (anon / publishable) key.\n")
+
+    # Decide which tables to probe
+    if not tables:
+        try:
+            tables = supabase_tables(base, key)
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403):
+                print("The project does not let the public key list all tables (that part is fine).")
+                print("Pass the table names yourself, for example:")
+                print(f"  leaklens --supabase {base} {key} customers orders")
+                return 2
+            print(f"Error: could not reach the Supabase Data API (HTTP {error.code})")
+            return 2
+        except (urllib.error.URLError, ValueError, OSError) as error:
+            print(f"Error: could not reach the Supabase Data API ({error})")
+            return 2
+        if not tables:
+            print("No tables are exposed to the Data API. Nothing to probe.")
+            return 0
+
+    exposed = []
+    protected = 0
+    empty = 0
+
+    for table in sorted(tables):
+        try:
+            status, _ = supabase_probe(base, key, table)
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                print(f"[?] Table '{table}' not found (check the name)")
+                continue
+            protected += 1
+            continue
+        except (urllib.error.URLError, OSError) as error:
+            print(f"[?] {table}: could not probe ({error})")
+            continue
+        if status == "exposed":
+            exposed.append(table)
+        elif status == "protected":
+            protected += 1
+        else:
+            empty += 1
+
+    for table in exposed:
+        print(f"[CRITICAL] Table '{table}' is readable with the public key")
+        print("    Reason: Row Level Security (RLS) is off - anyone can read this table\n")
+
+    print("-" * 40)
+    print(f"Tables checked:  {len(tables)}")
+    print(f"  EXPOSED   {len(exposed)}")
+    print(f"  protected {protected}")
+    print(f"  empty     {empty}")
+
+    return 1 if exposed else 0
+
+
 # ---------- report ----------
 
 def run_scan(root, label):
@@ -518,9 +637,32 @@ def main():
         "--web", action="store_true",
         help="scan a live website's HTML and JavaScript instead of a git repo",
     )
+    parser.add_argument(
+        "--supabase", action="store_true",
+        help="check a Supabase project for tables exposed without RLS (needs the public key as 2nd arg)",
+    )
+    parser.add_argument(
+        "key", nargs="?", default=None,
+        help="the Supabase public (anon / publishable) key, only with --supabase",
+    )
+    parser.add_argument(
+        "tables", nargs="*", default=[],
+        help="table names to check (only with --supabase); if omitted, LeakLens tries to list them",
+    )
     parser.add_argument("--version", action="version", version=f"leaklens {__version__}")
     args = parser.parse_args()
     target = args.target
+
+    # Supabase project: probe every exposed table with the public key
+    if args.supabase:
+        if not is_url(target):
+            print("Error: --supabase needs your project URL (https://xxxx.supabase.co)")
+            sys.exit(2)
+        if not args.key:
+            print("Error: pass the public key as the second argument")
+            print("Example: leaklens --supabase https://xxxx.supabase.co sb_publishable_...")
+            sys.exit(2)
+        sys.exit(run_supabase_scan(target, args.key, args.tables))
 
     # Live website: download the page and its JavaScript, like a browser
     if args.web:
