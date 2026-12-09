@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leaklens"
+version = "0.7.0"
+description = "Find exposed API keys and secrets in code, git history and live websites"
+readme = "README.md"
+requires-python = ">=3.8"
+authors = [{ name = "Sagi" }]
+
+[project.urls]
+Homepage = "https://github.com/sagigol04-afk/leaklens"
+
+[project.scripts]
+leaklens = "leaklens:main"
+
+[tool.setuptools]
+py-modules = ["leaklens"]

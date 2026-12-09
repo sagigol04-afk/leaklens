@@ -1,10 +1,12 @@
 """
-LeakLens v0.5 - Secret scanner for local folders and remote git repos
+LeakLens v0.7 - Secret scanner for local folders, remote git repos and live websites
 Usage:
-    python scanner.py [folder]
-    python scanner.py https://github.com/user/repo
+    leaklens [folder]
+    leaklens https://github.com/user/repo
+    leaklens --web https://your-site.com
 """
 
+import argparse
 import base64
 import json
 import os
@@ -14,6 +16,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
+
+__version__ = "0.7.0"
 
 PATTERNS = {
     # AI providers
@@ -304,6 +312,131 @@ def scan_git_history(root):
     return list(found.values()), commits_scanned
 
 
+# ---------- scanning live websites ----------
+
+USER_AGENT = f"LeakLens/{__version__} (+https://github.com/sagigol04-afk/leaklens)"
+MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024  # 5 MB per file
+MAX_SCRIPTS = 50
+
+# Keys that are meant to be in the browser, IF they are restricted
+PUBLIC_BY_DESIGN = {
+    "Google API Key": "Often public by design (Firebase, Maps) - make sure it is restricted in Google Cloud",
+}
+
+
+class ScriptCollector(HTMLParser):
+    """Collect the address of every JavaScript file that a page loads."""
+
+    def __init__(self):
+        super().__init__()
+        self.sources = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "script" and attrs.get("src"):
+            self.sources.append(attrs["src"])
+        elif tag == "link" and attrs.get("href"):
+            rel = (attrs.get("rel") or "").lower()
+            if "modulepreload" in rel or ("preload" in rel and attrs.get("as") == "script"):
+                self.sources.append(attrs["href"])
+
+
+def fetch(url):
+    """Download one URL, like a browser would. Returns (text, final_url)."""
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        data = response.read(MAX_DOWNLOAD_BYTES)
+        return data.decode("utf-8", errors="ignore"), response.geturl()
+
+
+def site_host(url):
+    host = (urlparse(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def is_same_site(url, base_url):
+    """True for the site itself and its subdomains, False for CDNs and third parties."""
+    host, base = site_host(url), site_host(base_url)
+    return host == base or host.endswith("." + base)
+
+
+def run_web_scan(url):
+    """Scan a page's HTML and its own JavaScript files. Returns the exit code."""
+    print(f"Scanning website: {url}\n")
+
+    try:
+        html, final_url = fetch(url)
+    except (urllib.error.URLError, ValueError, OSError) as error:
+        print(f"Error: could not load the page ({error})")
+        return 2
+
+    collector = ScriptCollector()
+    collector.feed(html)
+
+    # Inline <script> blocks are part of the HTML, so scanning the HTML covers them.
+    sources = [(final_url, html)]
+    external_skipped = 0
+    failed = 0
+    seen = set()
+
+    for src in collector.sources:
+        script_url = urljoin(final_url, src)
+        if urlparse(script_url).scheme not in ("http", "https") or script_url in seen:
+            continue
+        seen.add(script_url)
+
+        if not is_same_site(script_url, final_url):
+            external_skipped += 1
+            continue
+        if len(sources) > MAX_SCRIPTS:
+            break
+
+        try:
+            code, _ = fetch(script_url)
+            sources.append((script_url, code))
+        except (urllib.error.URLError, ValueError, OSError):
+            failed += 1
+
+    findings = {}
+    for source_url, text in sources:
+        for line in text.splitlines():
+            for name, secret in find_secrets(line):
+                if secret in findings:
+                    continue
+                if name in PUBLIC_BY_DESIGN:
+                    severity, reason = "MEDIUM", PUBLIC_BY_DESIGN[name]
+                else:
+                    severity, reason = "CRITICAL", "Visible to every visitor of the site - rotate this key NOW"
+                findings[secret] = {
+                    "type": name,
+                    "source": source_url,
+                    "value": mask(secret),
+                    "severity": severity,
+                    "reason": reason,
+                }
+
+    results = sorted(findings.values(), key=lambda f: SEVERITY_ORDER.index(f["severity"]))
+    for f in results:
+        print(f"[{f['severity']}] {f['type']}")
+        print(f"    Source: {f['source']}")
+        print(f"    Value:  {f['value']}")
+        print(f"    Reason: {f['reason']}\n")
+
+    counts = {level: 0 for level in SEVERITY_ORDER}
+    for f in results:
+        counts[f["severity"]] += 1
+
+    print("-" * 40)
+    print(f"Scripts scanned:          {len(sources) - 1}")
+    print(f"External scripts skipped: {external_skipped}")
+    if failed:
+        print(f"Scripts failed to load:   {failed}")
+    for level in SEVERITY_ORDER:
+        print(f"  {level:<9} {counts[level]}")
+
+    return 1 if counts["CRITICAL"] or counts["HIGH"] else 0
+
+
 # ---------- report ----------
 
 def run_scan(root, label):
@@ -373,7 +506,28 @@ def run_scan(root, label):
 
 
 def main():
-    target = sys.argv[1] if len(sys.argv) > 1 else "."
+    parser = argparse.ArgumentParser(
+        prog="leaklens",
+        description="Find exposed API keys and secrets in code, git history and live websites.",
+    )
+    parser.add_argument(
+        "target", nargs="?", default=".",
+        help="a folder, a git repo URL, or a website URL (with --web)",
+    )
+    parser.add_argument(
+        "--web", action="store_true",
+        help="scan a live website's HTML and JavaScript instead of a git repo",
+    )
+    parser.add_argument("--version", action="version", version=f"leaklens {__version__}")
+    args = parser.parse_args()
+    target = args.target
+
+    # Live website: download the page and its JavaScript, like a browser
+    if args.web:
+        if not is_url(target):
+            print("Error: --web needs a URL that starts with http:// or https://")
+            sys.exit(2)
+        sys.exit(run_web_scan(target))
 
     # Remote repo: clone -> scan -> always delete the clone
     if is_url(target):

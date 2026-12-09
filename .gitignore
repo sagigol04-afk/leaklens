@@ -11,3 +11,8 @@ __pycache__/
 *.pyc
 venv/
 .venv/
+
+# Created by pip install
+*.egg-info/
+build/
+dist/
